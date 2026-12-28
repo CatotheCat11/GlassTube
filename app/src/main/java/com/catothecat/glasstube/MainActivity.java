@@ -21,6 +21,7 @@ import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 
 import com.bumptech.glide.Glide;
+import com.bumptech.glide.Priority;
 import com.bumptech.glide.request.target.CustomTarget;
 import com.bumptech.glide.request.transition.Transition;
 import com.google.android.glass.media.Sounds;
@@ -280,15 +281,31 @@ public class MainActivity extends Activity {
                 .setText(title)
                 .setFootnote(uploaderName + " • " + viewCount + " views")
                 .setTimestamp(duration);
+        int cardPos = mCards.size();
         mCards.add(card);
+        Priority priority;
+        // Set load priority based on position of card
+        if (cardPos < 3) {
+            priority = Priority.IMMEDIATE;
+        } else if (cardPos < 5) {
+            priority = Priority.HIGH;
+        } else {
+            priority = Priority.NORMAL;
+        }
         Glide.with(MainActivity.this)
                 .asBitmap()
                 .override(640, 360)
+                .priority(priority)
                 .load(thumbnailUrl)
                 .into(new CustomTarget<Bitmap>() { // Use CustomTarget to handle the Bitmap directly
                     @Override
                     public void onResourceReady(@NonNull Bitmap resource, @Nullable Transition<? super Bitmap> transition) {
                         card.addImage(resource);
+                        if (cardPos == 2) { // After 3rd card's thumbnail loaded, refresh the scroll view to show the thumbnails for the first three cards.
+                            runOnUiThread(() -> {
+                                mAdapter.notifyDataSetChanged();
+                            });
+                        }
                     }
 
                     @Override
@@ -307,6 +324,7 @@ public class MainActivity extends Activity {
             String avatarUrl = uploaderAvatar.get(0).getUrl();
             Glide.with(MainActivity.this)
                     .asBitmap()
+                    .priority(priority)
                     .load(avatarUrl)
                     .into(new CustomTarget<Bitmap>() { // Use CustomTarget to handle the Bitmap directly
                         @Override
