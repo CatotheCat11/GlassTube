@@ -21,19 +21,25 @@ import com.google.android.exoplayer2.ExoPlayer;
 import com.google.android.exoplayer2.LoadControl;
 import com.google.android.exoplayer2.MediaItem;
 import com.google.android.exoplayer2.Player;
+import com.google.android.exoplayer2.source.MediaSource;
+import com.google.android.exoplayer2.source.MergingMediaSource;
+import com.google.android.exoplayer2.source.ProgressiveMediaSource;
+import com.google.android.exoplayer2.source.SingleSampleMediaSource;
+import com.google.android.exoplayer2.source.hls.HlsMediaSource;
 import com.google.android.exoplayer2.ui.PlayerView;
 import com.google.android.exoplayer2.ui.SubtitleView;
+import com.google.android.exoplayer2.upstream.DefaultDataSourceFactory;
 import com.google.android.glass.media.Sounds;
 import com.google.android.glass.touchpad.Gesture;
 import com.google.android.glass.touchpad.GestureDetector;
 import com.google.android.glass.widget.Slider;
 
-import org.schabi.newpipe.extractor.InfoItem;
+import org.schabi.newpipe.extractor.MediaFormat;
 import org.schabi.newpipe.extractor.NewPipe;
 import org.schabi.newpipe.extractor.ServiceList;
 import org.schabi.newpipe.extractor.StreamingService;
 import org.schabi.newpipe.extractor.exceptions.ExtractionException;
-import org.schabi.newpipe.extractor.playlist.PlaylistInfo;
+import org.schabi.newpipe.extractor.stream.AudioStream;
 import org.schabi.newpipe.extractor.stream.StreamInfo;
 import org.schabi.newpipe.extractor.stream.StreamType;
 import org.schabi.newpipe.extractor.stream.SubtitlesStream;
@@ -112,51 +118,72 @@ public class VideoActivity extends Activity {
                 Log.e(TAG, "Failed to fetch stream info");
                 finish();
             }
+
             String videoStreamUrl = null;
+            String audioStreamUrl = null;
+            boolean live = false;
 
             try {
-                // Check if it's a live stream
+                List<VideoStream> videoStreams = streamInfo.getVideoOnlyStreams();
+                if (videoStreams != null && !videoStreams.isEmpty()) {
+                    // Log the total number of available streams
+                    Log.d(TAG, "Total available video streams: " + videoStreams.size());
+
+                    // Log available streams
+                    // List is sorted from highest to lowest resolution.
+                    // Chooses 360p (or lower if not available), with format MPEG-4
+                    boolean streamFound = false;
+                    for (VideoStream stream : videoStreams) {
+                        Log.d(TAG, String.format("Stream: %s, Resolution: %s, Format: %s",
+                                stream.getUrl(), stream.getResolution(), stream.getFormat().getName()));
+                        if ((stream.getResolution().equals("360p") || stream.getResolution().equals("240p") || stream.getResolution().equals("144p")) && stream.getFormat() == MediaFormat.MPEG_4 && !streamFound) {
+                            videoStreamUrl = stream.getUrl();
+                            streamFound = true;
+                        }
+                    }
+                } else {
+                    Log.e(TAG, "No video streams available");
+                }
+
+                // For live streams, use the HLS URL if available
                 if (streamInfo.getStreamType().equals(StreamType.LIVE_STREAM)) {
-                    // For live streams, use the HLS manifest URL if available
                     String manifestUrl = streamInfo.getHlsUrl();
                     if (manifestUrl != null && !manifestUrl.isEmpty()) {
                         Log.d(TAG, "Playing HLS stream: " + manifestUrl);
                         videoStreamUrl = manifestUrl;
-                        return;
+                        live = true;
                     }
                 }
 
-                // Fall back to regular video streams if not live or HLS not available
-                List<VideoStream> videoStreams = streamInfo.getVideoStreams();
-                if (videoStreams != null && !videoStreams.isEmpty()) {
+                List<AudioStream> audioStreams = streamInfo.getAudioStreams();
+                if (audioStreams != null && !audioStreams.isEmpty()) {
                     // Log the total number of available streams
-                    Log.d(TAG, "Total available streams: " + videoStreams.size());
+                    Log.d(TAG, "Total available audio streams: " + audioStreams.size());
 
                     // Log available streams
-                    for (VideoStream stream : videoStreams) {
-                        Log.d(TAG, String.format("Stream: %s, Resolution: %s, Format: %s",
-                                stream.getUrl(), stream.getResolution(), stream.getFormat().getName()));
+                    for (AudioStream stream : audioStreams) {
+                        Log.d(TAG, String.format("Stream: %s, Format: %s",
+                                stream.getUrl(), stream.getFormat().getName()));
                     }
-                    videoStreamUrl = videoStreams.get(0).getUrl();
+                    audioStreamUrl = audioStreams.get(0).getUrl(); // Use the first one in the list.
                 } else {
-                    Log.e(TAG, "No video streams available");
+                    Log.e(TAG, "No audio streams available");
                 }
-                // Build the MediaItem with subtitles
-                MediaItem.Builder mediaItemBuilder = new MediaItem.Builder()
-                        .setUri(videoStreamUrl);
+
+                MediaItem.SubtitleConfiguration subtitleConfig = null;
+                // Build the subtitle config
                 List<SubtitlesStream> subtitleStreams = streamInfo.getSubtitles();
                 if (subtitleStreams != null && !subtitleStreams.isEmpty()) {
                     for (SubtitlesStream subtitle : subtitleStreams) {
-                        MediaItem.SubtitleConfiguration subtitleConfig = new MediaItem.SubtitleConfiguration.Builder(Uri.parse(subtitle.getUrl()))
+                        subtitleConfig = new MediaItem.SubtitleConfiguration.Builder(Uri.parse(subtitle.getUrl()))
                                 .setLanguage(subtitle.getLanguageTag())
                                 .setMimeType(subtitle.getFormat().getMimeType())
                                 .setSelectionFlags(C.SELECTION_FLAG_DEFAULT)
                                 .build();
-                        mediaItemBuilder.setSubtitleConfigurations(List.of(subtitleConfig));
-                        break; // For now, just add the first subtitle track
+                        break; // Use the first subtitle track only.
                     }
                 }
-                playVideo(mediaItemBuilder.build(), false); //TODO: How to detect if video is 360?
+                playVideo(Uri.parse(videoStreamUrl), Uri.parse(audioStreamUrl), subtitleConfig, live, false); //TODO: How to detect if video is 360?
             } catch (Exception e) {
                 Log.e(TAG, "Error processing stream info", e);
                 AudioManager am = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
@@ -166,7 +193,27 @@ public class VideoActivity extends Activity {
         }
     }
 
-    private void playVideo(MediaItem mediaItem, Boolean sphereView) {
+    private void playVideo(Uri videoUri, Uri audioUri, MediaItem.SubtitleConfiguration subtitleConfig, Boolean live, Boolean sphereView) {
+
+        DefaultDataSourceFactory dataSourceFactory = new DefaultDataSourceFactory(this);
+        MediaSource mediaSource;
+        if (live) { // Live only needs the HLS stream.
+            mediaSource = new HlsMediaSource.Factory(dataSourceFactory)
+                    .createMediaSource(MediaItem.fromUri(videoUri));
+        } else {
+            ProgressiveMediaSource videoSource = new ProgressiveMediaSource.Factory(dataSourceFactory)
+                    .createMediaSource(MediaItem.fromUri(videoUri));
+            ProgressiveMediaSource audioSource = new ProgressiveMediaSource.Factory(dataSourceFactory)
+                    .createMediaSource(MediaItem.fromUri(audioUri));
+            if (subtitleConfig != null) {
+                SingleSampleMediaSource subtitleSource = new SingleSampleMediaSource.Factory(dataSourceFactory)
+                        .createMediaSource(subtitleConfig, C.TIME_UNSET);
+                mediaSource = new MergingMediaSource(videoSource, audioSource, subtitleSource);
+            } else {
+                mediaSource = new MergingMediaSource(videoSource, audioSource);
+            }
+        }
+
         if (sphereView) {
             setContentView(R.layout.video_view_360);
             mGestureDetector = createGestureDetector(this);
@@ -214,7 +261,7 @@ public class VideoActivity extends Activity {
             controlBar.setVisibility(View.GONE);
             controlsVisible = false;
         }, 3000);
-        player.setMediaItem(mediaItem);
+        player.setMediaSource(mediaSource);
         player.setWakeMode(C.WAKE_MODE_NETWORK);
         player.prepare();
         player.play();
